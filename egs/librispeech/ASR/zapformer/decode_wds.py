@@ -313,36 +313,39 @@ def decode_filter_func(sample: Dict, sample_rate: int = 16000) -> bool:
 def _get_decode_lang_ids(params: AttributeDict, model, batch: dict, device) -> torch.Tensor:
     """Build injection lang ids for decoding.
 
-    If ``params.lang`` is set, use that language for every utterance.
-    Otherwise (unknown language), inject ``<lang_auto>``.
+    If ``params.lang`` is set (e.g. "en"), condition every utterance on that
+    language. A requested language without a dedicated BPE token falls back to
+    ``<lang_other>``. Empty means unknown: inject ``<lang_auto>`` (id 0).
     """
     n = batch["feature"].size(0)
     if params.lang:
-        inject_id = params.lang_str_to_inject_id.get(
-            params.lang, params.lang_inject_other_id
-        )
+        tok = params.sp.piece_to_id(f"<lang_{params.lang}>")
+        if tok == params.unk_id:
+            tok = params.lang_other_id
+        inject_id = tok - params.lang_auto_id
     else:
-        inject_id = params.lang_auto_id_inject
+        inject_id = 0
     return torch.full((n,), inject_id, dtype=torch.long, device=device)
 
 
 def _split_lang_token(params: AttributeDict, hyp_tokens: List[List[int]]):
     """Strip leading/trailing lang token from each hyp.
 
+    A token is a lang token iff its id lies in ``[lang_auto_id, lang_other_id]``.
     Returns (text_tokens, lang_inject_ids) where lang_inject_ids is the
-    predicted injection id per utterance (or None if no lang token found).
+    injection id (``tok_id - lang_auto_id``) per utterance, or None.
     """
-    out_to_inject = params.lang_out_to_inject
+    lo, hi, base = params.lang_auto_id, params.lang_other_id, params.lang_auto_id
     texts = []
     langs = []
     for toks in hyp_tokens:
         toks = list(toks)
         lang_id = None
-        if toks and toks[0] in out_to_inject:
-            lang_id = out_to_inject[toks[0]]
+        if toks and lo <= toks[0] <= hi:
+            lang_id = toks[0] - base
             toks = toks[1:]
-        elif toks and toks[-1] in out_to_inject:
-            lang_id = out_to_inject[toks[-1]]
+        elif toks and lo <= toks[-1] <= hi:
+            lang_id = toks[-1] - base
             toks = toks[:-1]
         texts.append(toks)
         langs.append(lang_id)
@@ -614,25 +617,22 @@ def main():
     params.vocab_size = sp.get_piece_size()
 
     if params.use_lid:
-        assert params.num_langs > 0, "num_langs must be > 0 when use_lid is True"
-        assert (
-            params.num_inject_langs == params.num_langs + 2
-        ), f"num_inject_langs == num_langs + 2, got {params.num_inject_langs} vs {params.num_langs}"
-        bpe_size = sp.get_piece_size()
-        params.lang_auto_id = bpe_size
-        head_start = bpe_size + 1
-        params.lang_other_id = bpe_size + 1 + params.num_langs
-        params.vocab_size = bpe_size + params.num_langs + 2
-        params.lang_str_to_inject_id = {
-            f"lang_{i}": i for i in range(params.num_langs)
-        }
-        params.lang_inject_other_id = params.num_langs
-        params.lang_auto_id_inject = params.num_langs + 1
-        # Map output lang token id -> injection id (head i -> i, other -> num_langs)
-        params.lang_out_to_inject = {
-            head_start + i: i for i in range(params.num_langs)
-        }
-        params.lang_out_to_inject[params.lang_other_id] = params.num_langs
+        # Language ids and vocab sizes are read from the BPE model, which must
+        # carry a contiguous block: <lang_auto>, <lang_xx>..., <lang_other>.
+        params.unk_id = sp.piece_to_id("<unk>")
+        params.sp = sp
+        lang_auto_id = sp.piece_to_id("<lang_auto>")
+        lang_other_id = sp.piece_to_id("<lang_other>")
+        assert lang_auto_id != params.unk_id, "<lang_auto> not found in BPE vocab"
+        assert lang_other_id != params.unk_id, "<lang_other> not found in BPE vocab"
+        assert lang_other_id > lang_auto_id, (
+            f"expect <lang_auto> before <lang_other>, got ids "
+            f"{lang_auto_id} and {lang_other_id}"
+        )
+        params.lang_auto_id = lang_auto_id
+        params.lang_other_id = lang_other_id
+        params.num_langs = lang_other_id - lang_auto_id
+        params.num_inject_langs = params.num_langs + 1
 
     logging.info(params)
 

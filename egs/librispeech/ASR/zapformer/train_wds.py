@@ -351,23 +351,8 @@ def add_model_arguments(parser: argparse.ArgumentParser):
         "--use-lid",
         type=str2bool,
         default=False,
-        help="If True, enable language identification / conditioning features.",
-    )
-
-    parser.add_argument(
-        "--num-langs",
-        type=int,
-        default=0,
-        help="Number of head languages (output lang tokens + other). "
-        "Must be > 0 when --use-lid is True.",
-    )
-
-    parser.add_argument(
-        "--num-inject-langs",
-        type=int,
-        default=0,
-        help="Number of language injection IDs (num_langs + <lang_other> + <lang_auto> = num_langs + 2). "
-        "Used to size the shared lang embedding.",
+        help="If True, enable language identification / conditioning features. "
+        "Language ids and vocab sizes are read from the BPE model.",
     )
 
     parser.add_argument(
@@ -380,21 +365,21 @@ def add_model_arguments(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--lang-inject-stacks",
         type=str,
-        default="",
+        default="0,1",
         help="Comma-separated stack indices to inject lang embedding, e.g. '0,1'. Empty means no injection.",
     )
 
     parser.add_argument(
         "--lang-cond-joiner",
         type=str2bool,
-        default=False,
+        default=True,
         help="If True, inject lang embedding into the joiner.",
     )
 
     parser.add_argument(
         "--use-lid-head",
         type=str2bool,
-        default=False,
+        default=True,
         help="If True, add an independent LID classification head (ablation alternative to sequence token).",
     )
 
@@ -408,7 +393,7 @@ def add_model_arguments(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--lang-in-sequence",
         type=str2bool,
-        default=True,
+        default=False,
         help="If True, prepend the lang token to the target sequence.",
     )
 
@@ -1049,7 +1034,6 @@ def get_model(params: AttributeDict) -> nn.Module:
         use_attention_decoder=params.use_attention_decoder,
         use_lid=params.use_lid,
         num_inject_langs=params.num_inject_langs if params.use_lid else 0,
-        num_langs=params.num_langs if params.use_lid else 0,
         lang_dim=params.lang_dim,
         use_lid_head=params.use_lid_head if params.use_lid else False,
         lid_loss_scale=params.lid_loss_scale,
@@ -1223,23 +1207,39 @@ def save_checkpoint(
 
 
 
-def _get_lang_inject_ids(params: AttributeDict, batch: dict) -> Tensor:
-    """Map batch language labels to injection ids."""
-    lang_map = params.lang_str_to_inject_id
-    default_id = params.lang_inject_other_id
-    langs = batch["lang"]
-    return torch.tensor(
-        [lang_map.get(lang, default_id) for lang in langs], dtype=torch.long
-    )
+def _lang_token_id(sp: Ssentencepiece, lang: str, unk_id: int, other_id: int) -> int:
+    """Return the BPE token id for ``<lang_{lang}>``, falling back to <lang_other>."""
+    tok = sp.piece_to_id(f"<lang_{lang}>")
+    return other_id if tok == unk_id else tok
 
 
-def _prepend_lang_token(params: AttributeDict, y: List[List[int]], batch: dict) -> List[List[int]]:
+def _get_lang_inject_ids(
+    params: AttributeDict, sp: Ssentencepiece, batch: dict
+) -> Tensor:
+    """Map batch language strings to injection ids.
+
+    Injection id = bpe_token_id - lang_auto_id, so <lang_auto> -> 0,
+    head langs -> 1..N, <lang_other> -> N+1. Long-tail languages that have no
+    dedicated token in the BPE fall back to <lang_other>.
+    """
+    unk_id = params.unk_id
+    other_id = params.lang_other_id
+    base = params.lang_auto_id
+    ids = [
+        _lang_token_id(sp, lang, unk_id, other_id) - base for lang in batch["lang"]
+    ]
+    return torch.tensor(ids, dtype=torch.long)
+
+
+def _prepend_lang_token(
+    params: AttributeDict, sp: Ssentencepiece, y: List[List[int]], batch: dict
+) -> List[List[int]]:
     """Insert the lang output token at begin/end of each target sequence."""
-    lang_map = params.lang_str_to_output_id
-    default_id = params.lang_other_id
+    unk_id = params.unk_id
+    other_id = params.lang_other_id
     out = []
     for tokens, lang in zip(y, batch["lang"]):
-        lang_token = lang_map.get(lang, default_id)
+        lang_token = _lang_token_id(sp, lang, unk_id, other_id)
         if params.lang_token_position == "begin":
             out.append([lang_token] + list(tokens))
         else:
@@ -1285,17 +1285,19 @@ def compute_loss(
     y = sp.encode(texts, out_type=int)
 
     lang_ids = None
+    real_lang_ids = None
     if params.use_lid:
-        # lang_ids: injection ids (0..num_langs-1 head, num_langs=<lang_other>, num_langs+1=<lang_auto>)
-        lang_ids = _get_lang_inject_ids(params, batch)
+        # real_lang_ids: injection ids (0=<lang_auto>, 1..N=head, N+1=<lang_other>),
+        # always the true language; also the LID head target.
+        real_lang_ids = _get_lang_inject_ids(params, sp, batch).to(device)
+        lang_ids = real_lang_ids
         if is_training and params.p_auto > 0:
-            # per-sample Bernoulli replacement with <lang_auto>
-            auto_mask = torch.rand(lang_ids.size(0)) < params.p_auto
+            # per-sample Bernoulli replacement with <lang_auto> (injection id 0)
+            auto_mask = torch.rand(lang_ids.size(0), device=device) < params.p_auto
             lang_ids = lang_ids.clone()
-            lang_ids[auto_mask] = params.lang_auto_id_inject
-        lang_ids = lang_ids.to(device)
+            lang_ids[auto_mask] = 0
         if params.lang_in_sequence:
-            y = _prepend_lang_token(params, y, batch)
+            y = _prepend_lang_token(params, sp, y, batch)
 
     y = k2.RaggedTensor(y)
 
@@ -1313,6 +1315,7 @@ def compute_loss(
             lm_scale=params.lm_scale,
             aux_loss_scale=aux_loss_scale,
             lang_ids=lang_ids,
+            real_lang_ids=real_lang_ids,
         )
 
         loss = 0.0
@@ -1702,31 +1705,29 @@ def run(local_rank, world_size, args):
     params.vocab_size = sp.get_piece_size()
 
     if params.use_lid:
-        assert params.num_langs > 0, "num_langs must be > 0 when use_lid is True"
-        assert (
-            params.num_inject_langs == params.num_langs + 2
-        ), f"num_inject_langs == num_langs + 2, got {params.num_inject_langs} vs {params.num_langs}"
-
-        # Token layout appended after the BPE vocab (contiguous):
-        #   <lang_auto>, <lang_00>, ..., <lang_{N-1}>, <lang_other>
-        bpe_size = sp.get_piece_size()
-        params.lang_auto_id = bpe_size
-        head_start = bpe_size + 1
-        params.lang_other_id = bpe_size + 1 + params.num_langs  # last token
-        # vocab now includes: N head + <lang_other> + <lang_auto>
-        params.vocab_size = bpe_size + params.num_langs + 2
-
-        # Injection id: 0..N-1 head, N = other, N+1 = auto
-        params.lang_str_to_inject_id = {
-            f"lang_{i}": i for i in range(params.num_langs)
-        }
-        params.lang_inject_other_id = params.num_langs
-        # Output id (sequence token): head i -> head_start + i, other -> lang_other_id
-        params.lang_str_to_output_id = {
-            f"lang_{i}": head_start + i for i in range(params.num_langs)
-        }
-        # Backward-compatible aliases used by helpers
-        params.lang_auto_id_inject = params.num_langs + 1
+        # Language ids and vocab sizes are read from the BPE model, which must
+        # carry a contiguous block: <lang_auto>, <lang_xx>..., <lang_other>.
+        params.unk_id = sp.piece_to_id("<unk>")
+        lang_auto_id = sp.piece_to_id("<lang_auto>")
+        lang_other_id = sp.piece_to_id("<lang_other>")
+        assert lang_auto_id != params.unk_id, "<lang_auto> not found in BPE vocab"
+        assert lang_other_id != params.unk_id, "<lang_other> not found in BPE vocab"
+        assert lang_other_id > lang_auto_id, (
+            f"expect <lang_auto> before <lang_other>, got ids "
+            f"{lang_auto_id} and {lang_other_id}"
+        )
+        params.lang_auto_id = lang_auto_id
+        params.lang_other_id = lang_other_id
+        # num_langs = head langs + <lang_other> (excludes <lang_auto>)
+        params.num_langs = lang_other_id - lang_auto_id
+        # injection ids: <lang_auto>=0, head langs=1..N, <lang_other>=N+1
+        params.num_inject_langs = params.num_langs + 1
+        # BPE already contains the lang tokens; vocab_size is unchanged.
+        logging.info(
+            f"LID: <lang_auto>={lang_auto_id}, <lang_other>={lang_other_id}, "
+            f"num_langs={params.num_langs}, "
+            f"num_inject_langs={params.num_inject_langs}"
+        )
 
     if not params.use_transducer:
         if not params.use_attention_decoder:

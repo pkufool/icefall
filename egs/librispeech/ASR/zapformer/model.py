@@ -44,7 +44,6 @@ class AsrModel(nn.Module):
         use_attention_decoder: bool = False,
         use_lid: bool = False,
         num_inject_langs: int = 0,
-        num_langs: int = 0,
         lang_dim: int = 64,
         use_lid_head: bool = False,
         lid_loss_scale: float = 0.1,
@@ -85,8 +84,9 @@ class AsrModel(nn.Module):
             Whether to enable language identification features (lang embedding
             injection, lang token in sequence). Default: False.
           num_inject_langs:
-            Number of language injection IDs (N head + other + auto). Used to
-            build the shared ``lang_embedding``. Only used when use_lid is True.
+            Number of language injection IDs (auto + head langs + other), read
+            from the BPE vocab as ``<lang_other> - <lang_auto> + 1``. Sizes the
+            shared ``lang_embedding`` and the LID head. Only used when use_lid.
           lang_dim:
             Dimension of the shared language embedding. Default: 64.
           use_lid_head:
@@ -153,11 +153,12 @@ class AsrModel(nn.Module):
         self.lid_loss_scale = lid_loss_scale
         if use_lid_head:
             assert use_lid
-            assert num_langs > 0
-            self.num_langs = num_langs
-            # LID head predicts over the N output langs + <lang_other>, i.e. the
-            # sequence lang tokens (excludes <lang_auto>).
-            self.lid_head = ScaledLinear(encoder_dim, num_langs + 1, initial_scale=0.1)
+            assert num_inject_langs > 0
+            # LID head has one logit per injection id (auto + head langs + other),
+            # so argmax directly gives the injection id used for conditioning.
+            self.lid_head = ScaledLinear(
+                encoder_dim, num_inject_langs, initial_scale=0.1
+            )
 
 
     def forward_encoder(
@@ -365,6 +366,7 @@ class AsrModel(nn.Module):
         lm_scale: float = 0.0,
         aux_loss_scale: float = 0.0,
         lang_ids: Optional[torch.Tensor] = None,
+        real_lang_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -461,10 +463,14 @@ class AsrModel(nn.Module):
             attention_decoder_loss = torch.empty(0)
 
         if self.use_lid_head:
+            assert real_lang_ids is not None, (
+                "use_lid_head=True requires real_lang_ids (true language "
+                "injection ids) to be passed to forward()."
+            )
             lid_loss = self._compute_lid_loss(
                 encoder_out=encoder_out,
                 encoder_out_lens=encoder_out_lens,
-                lang_ids=lang_ids,
+                lid_targets=real_lang_ids,
             )
         else:
             lid_loss = torch.empty(0)
@@ -475,25 +481,21 @@ class AsrModel(nn.Module):
         self,
         encoder_out: torch.Tensor,
         encoder_out_lens: torch.Tensor,
-        lang_ids: Optional[torch.Tensor],
+        lid_targets: Optional[torch.Tensor],
     ) -> torch.Tensor:
         """Masked mean-pool encoder output, classify language, return CE loss.
 
-        ``lang_ids`` are injection ids: ``0..N-1`` head langs, ``N`` = <lang_other>,
-        ``N+1`` = <lang_auto>. The auto samples have no real language target, so
-        they are excluded from the CE loss. Head ids and <lang_other> map
-        one-to-one to the output lang token space (0..N).
+        ``lid_targets`` are the *real* language injection ids (0 = <lang_auto>,
+        1..N = head langs, N+1 = <lang_other>). They are never replaced by
+        ``p_auto``, so the LID head always learns the true language. This is
+        independent of the (possibly auto-replaced) injection ids fed to the
+        encoder/joiner.
         """
-        assert lang_ids is not None
+        assert lid_targets is not None
         mask = make_pad_mask(encoder_out_lens, max_len=encoder_out.size(1))  # (N, T)
         valid = (~mask).unsqueeze(-1).to(encoder_out.dtype)  # (N, T, 1)
         pooled = (encoder_out * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)  # (N, C)
-        lid_logits = self.lid_head(pooled)  # (N, num_langs + 1)
-
-        auto_id = self.num_langs + 1
-        keep = lang_ids != auto_id
-        if not keep.any():
-            return torch.zeros((), device=encoder_out.device, dtype=lid_logits.dtype)
+        lid_logits = self.lid_head(pooled)  # (N, num_inject_langs)
         return torch.nn.functional.cross_entropy(
-            lid_logits[keep], lang_ids[keep].long(), reduction="sum"
+            lid_logits, lid_targets.long(), reduction="sum"
         )
