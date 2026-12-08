@@ -951,7 +951,11 @@ def get_encoder_model(params: AttributeDict) -> nn.Module:
         chunk_size=lookup(params, "chunk_size"),
         left_context_frames=lookup(params, "left_context_frames"),
         lang_dim=params.lang_dim if params.use_lid else 0,
-        lang_inject_stacks=tuple(params.lang_inject_stacks) if params.use_lid else (),
+        lang_inject_stacks=(
+            tuple(int(s) for s in params.lang_inject_stacks.split(",") if s.strip())
+            if params.use_lid and params.lang_inject_stacks
+            else ()
+        ),
     )
     return encoder
 

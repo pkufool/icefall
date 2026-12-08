@@ -196,7 +196,10 @@ class Zapformer(EncoderInterface):
             assert lang_dim > 0
             lang_projs = {}
             for i in lang_inject_stacks:
-                stack_dim = downsampling_factor[i] * encoder_dim[i]
+                # after downsample_by, channels = ds * (stack input channels),
+                # and every stack's input is `input_dim` (see ZapformerEncoder's
+                # dim=downsampling_factor[i]*input_dim above).
+                stack_dim = downsampling_factor[i] * input_dim
                 lang_projs[str(i)] = nn.Linear(lang_dim, stack_dim, bias=False)
             self.lang_projs = nn.ModuleDict(lang_projs)
         else:
