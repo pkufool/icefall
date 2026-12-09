@@ -497,9 +497,11 @@ class AsrModel(nn.Module):
         encoder/joiner.
         """
         assert lid_targets is not None
-        mask = make_pad_mask(encoder_out_lens, max_len=encoder_out.size(1))  # (N, T)
-        valid = (~mask).unsqueeze(-1).to(encoder_out.dtype)  # (N, T, 1)
-        pooled = (encoder_out * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)  # (N, C)
+        # Detach so LID gradients do not flow back into the encoder.
+        enc = encoder_out.detach()
+        mask = make_pad_mask(encoder_out_lens, max_len=enc.size(1))  # (N, T)
+        valid = (~mask).unsqueeze(-1).to(enc.dtype)  # (N, T, 1)
+        pooled = (enc * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)  # (N, C)
         lid_logits = self.lid_head(pooled)  # (N, num_inject_langs)
         return torch.nn.functional.cross_entropy(
             lid_logits,
