@@ -47,6 +47,7 @@ class AsrModel(nn.Module):
         lang_dim: int = 64,
         use_lid_head: bool = False,
         lid_loss_scale: float = 0.1,
+        lid_label_smoothing: float = 0.0,
     ):
         """A joint CTC & Transducer ASR model with optional language identification.
 
@@ -94,6 +95,9 @@ class AsrModel(nn.Module):
             Default: False.
           lid_loss_scale:
             Weight for the LID head CE loss. Default: 0.1.
+          lid_label_smoothing:
+            Label smoothing applied to the LID head CE loss. Default: 0.0
+            (disabled).
         """
         super().__init__()
 
@@ -151,6 +155,7 @@ class AsrModel(nn.Module):
 
         self.use_lid_head = use_lid_head
         self.lid_loss_scale = lid_loss_scale
+        self.lid_label_smoothing = lid_label_smoothing
         if use_lid_head:
             assert use_lid
             assert num_inject_langs > 0
@@ -473,7 +478,7 @@ class AsrModel(nn.Module):
                 lid_targets=real_lang_ids,
             )
         else:
-            lid_loss = torch.empty(0)
+            lid_loss = torch.zeros((), device=device)
 
         return simple_loss, pruned_loss, ctc_loss, attention_decoder_loss, lid_loss
 
@@ -497,5 +502,8 @@ class AsrModel(nn.Module):
         pooled = (encoder_out * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)  # (N, C)
         lid_logits = self.lid_head(pooled)  # (N, num_inject_langs)
         return torch.nn.functional.cross_entropy(
-            lid_logits, lid_targets.long(), reduction="sum"
+            lid_logits,
+            lid_targets.long(),
+            label_smoothing=self.lid_label_smoothing,
+            reduction="sum",
         )

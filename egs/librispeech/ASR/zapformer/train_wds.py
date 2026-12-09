@@ -391,6 +391,13 @@ def add_model_arguments(parser: argparse.ArgumentParser):
     )
 
     parser.add_argument(
+        "--lid-label-smoothing",
+        type=float,
+        default=0.0,
+        help="Label smoothing for the LID head CE loss. 0 disables it.",
+    )
+
+    parser.add_argument(
         "--lang-in-sequence",
         type=str2bool,
         default=False,
@@ -1041,6 +1048,7 @@ def get_model(params: AttributeDict) -> nn.Module:
         lang_dim=params.lang_dim,
         use_lid_head=params.use_lid_head if params.use_lid else False,
         lid_loss_scale=params.lid_loss_scale,
+        lid_label_smoothing=params.lid_label_smoothing if params.use_lid else 0.0,
     )
     return model
 
