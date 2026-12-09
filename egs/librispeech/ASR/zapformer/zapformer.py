@@ -24,6 +24,7 @@ import warnings
 from typing import List, Optional, Tuple, Union
 
 import torch
+from diag_log import diag_log_gate
 from encoder_interface import EncoderInterface
 from zapformer_modules import (
     ActivationAndLinear,
@@ -103,6 +104,8 @@ class Zapformer(EncoderInterface):
         causal: bool = False,
         chunk_size: Tuple[int] = [-1],
         left_context_frames: Tuple[int] = [-1],
+        lang_dim: int = 0,
+        lang_inject_stacks: Tuple[int] = (),
     ) -> None:
         super(Zapformer, self).__init__()
 
@@ -188,6 +191,20 @@ class Zapformer(EncoderInterface):
 
         self.out_norm = RmsNorm()
 
+        self.lang_inject_stacks = lang_inject_stacks
+        if lang_inject_stacks:
+            assert lang_dim > 0
+            lang_projs = {}
+            for i in lang_inject_stacks:
+                # after downsample_by, channels = ds * (stack input channels),
+                # and every stack's input is `input_dim` (see ZapformerEncoder's
+                # dim=downsampling_factor[i]*input_dim above).
+                stack_dim = downsampling_factor[i] * input_dim
+                lang_projs[str(i)] = nn.Linear(lang_dim, stack_dim, bias=False)
+            self.lang_projs = nn.ModuleDict(lang_projs)
+        else:
+            self.lang_projs = nn.ModuleDict()
+
 
     def get_chunk_info(self) -> Tuple[int, int]:
         """
@@ -223,6 +240,7 @@ class Zapformer(EncoderInterface):
         x_lens: Tensor,
         src_key_padding_mask: Optional[Tensor] = None,
         aux_loss_scale: float = 0.0,
+        lang_emb: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Tensor]:
         """
         Args:
@@ -269,6 +287,9 @@ class Zapformer(EncoderInterface):
         for i, module in enumerate(self.encoders):
             ds = self.downsampling_factor[i]
             x = downsample_by(x, ds)
+            if lang_emb is not None and str(i) in self.lang_projs:
+                # lang_emb: (N, lang_dim) -> (N, stack_dim) -> (1, N, stack_dim) broadcast to (T, N, stack_dim)
+                x = x + self.lang_projs[str(i)](lang_emb).unsqueeze(0)
             T = x.shape[0]
             x = module(
                 x,
@@ -1184,7 +1205,7 @@ class MultiheadRelPosGatedSelfAttention(nn.Module):
 
         if torch.jit.is_scripting() or torch.jit.is_tracing():
             pass
-        elif random.random() < 0.001:
+        elif diag_log_gate(0.001):
             self._print_attn_entropy(attn_weights)
 
         vg = self.vg_in_proj(x_vg)
@@ -1387,7 +1408,7 @@ class PenalizeLargeAttentionScores(torch.autograd.Function):
                     avg_scores = avg_scores * (~mask) # mask: (batch, time)
                 query_scores = (avg_scores - ctx.limit).relu()
 
-                if random.random() < 0.0005:
+                if diag_log_gate(0.0005):
                     query_excess = query_scores.mean(dim=(1,2)).to('cpu')
                     avg_scores_mean = avg_scores.mean(dim=(1,2)).to('cpu')
                     logging.info(f"PenalizeLargeAttentionScores: {ctx.name}, limit={ctx.limit}, avg_scores={avg_scores_mean}, query_excess={query_excess}")
