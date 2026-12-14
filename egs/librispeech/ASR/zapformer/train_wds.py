@@ -398,6 +398,21 @@ def add_model_arguments(parser: argparse.ArgumentParser):
     )
 
     parser.add_argument(
+        "--lid-only-auto",
+        type=str2bool,
+        default=False,
+        help="If True, compute the LID head loss only on samples whose lang id "
+        "was replaced by <lang_auto>. Otherwise every sample is used.",
+    )
+
+    parser.add_argument(
+        "--lang-emb-zero-init",
+        type=str2bool,
+        default=False,
+        help="If True, initialize the shared language embedding with zeros.",
+    )
+
+    parser.add_argument(
         "--lang-in-sequence",
         type=str2bool,
         default=False,
@@ -1049,6 +1064,7 @@ def get_model(params: AttributeDict) -> nn.Module:
         use_lid_head=params.use_lid_head if params.use_lid else False,
         lid_loss_scale=params.lid_loss_scale,
         lid_label_smoothing=params.lid_label_smoothing if params.use_lid else 0.0,
+        lang_emb_zero_init=params.lang_emb_zero_init if params.use_lid else False,
     )
     return model
 
@@ -1298,6 +1314,7 @@ def compute_loss(
 
     lang_ids = None
     real_lang_ids = None
+    lid_mask = None
     if params.use_lid:
         # real_lang_ids: injection ids (0=<lang_auto>, 1..N=head, N+1=<lang_other>),
         # always the true language; also the LID head target.
@@ -1308,9 +1325,10 @@ def compute_loss(
             auto_mask = torch.rand(lang_ids.size(0), device=device) < params.p_auto
             lang_ids = lang_ids.clone()
             lang_ids[auto_mask] = 0
+            if params.lid_only_auto:
+                lid_mask = auto_mask
         if params.lang_in_sequence:
             y = _prepend_lang_token(params, sp, y, batch)
-
     y = k2.RaggedTensor(y)
 
     if specaug is not None:
@@ -1328,6 +1346,7 @@ def compute_loss(
             aux_loss_scale=aux_loss_scale,
             lang_ids=lang_ids,
             real_lang_ids=real_lang_ids,
+            lid_mask=lid_mask,
         )
 
         loss = 0.0

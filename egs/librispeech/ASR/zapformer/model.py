@@ -48,6 +48,7 @@ class AsrModel(nn.Module):
         use_lid_head: bool = False,
         lid_loss_scale: float = 0.1,
         lid_label_smoothing: float = 0.0,
+        lang_emb_zero_init: bool = False,
     ):
         """A joint CTC & Transducer ASR model with optional language identification.
 
@@ -98,6 +99,8 @@ class AsrModel(nn.Module):
           lid_label_smoothing:
             Label smoothing applied to the LID head CE loss. Default: 0.0
             (disabled).
+          lang_emb_zero_init:
+            If True, initialize the shared language embedding with zeros.
         """
         super().__init__()
 
@@ -150,6 +153,8 @@ class AsrModel(nn.Module):
         if use_lid:
             assert num_inject_langs > 0
             self.lang_embedding = nn.Embedding(num_inject_langs, lang_dim)
+            if lang_emb_zero_init:
+                nn.init.zeros_(self.lang_embedding.weight)
         else:
             assert num_inject_langs == 0
 
@@ -372,6 +377,7 @@ class AsrModel(nn.Module):
         aux_loss_scale: float = 0.0,
         lang_ids: Optional[torch.Tensor] = None,
         real_lang_ids: Optional[torch.Tensor] = None,
+        lid_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -476,6 +482,7 @@ class AsrModel(nn.Module):
                 encoder_out=encoder_out,
                 encoder_out_lens=encoder_out_lens,
                 lid_targets=real_lang_ids,
+                lid_mask=lid_mask,
             )
         else:
             lid_loss = torch.zeros((), device=device)
@@ -487,6 +494,7 @@ class AsrModel(nn.Module):
         encoder_out: torch.Tensor,
         encoder_out_lens: torch.Tensor,
         lid_targets: Optional[torch.Tensor],
+        lid_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Masked mean-pool encoder output, classify language, return CE loss.
 
@@ -495,6 +503,11 @@ class AsrModel(nn.Module):
         ``p_auto``, so the LID head always learns the true language. This is
         independent of the (possibly auto-replaced) injection ids fed to the
         encoder/joiner.
+
+        ``lid_mask`` is an optional bool tensor of shape (N,). When given, only
+        those samples contribute to the loss. It is used to restrict LID
+        training to samples whose injection id was replaced by ``<lang_auto>``,
+        where identifying the language is actually non-trivial.
         """
         assert lid_targets is not None
         # Detach so LID gradients do not flow back into the encoder.
@@ -503,9 +516,16 @@ class AsrModel(nn.Module):
         valid = (~mask).unsqueeze(-1).to(enc.dtype)  # (N, T, 1)
         pooled = (enc * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)  # (N, C)
         lid_logits = self.lid_head(pooled)  # (N, num_inject_langs)
+        targets = lid_targets.long()
+        if lid_mask is not None and lid_mask.any():
+            lid_logits = lid_logits[lid_mask]
+            targets = targets[lid_mask]
+        elif lid_mask is not None:
+            # No sample was replaced by <lang_auto>: nothing to learn from.
+            return torch.zeros((), device=encoder_out.device)
         return torch.nn.functional.cross_entropy(
             lid_logits,
-            lid_targets.long(),
+            targets,
             label_smoothing=self.lid_label_smoothing,
             reduction="sum",
         )
