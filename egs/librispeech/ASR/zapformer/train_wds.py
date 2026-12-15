@@ -1160,7 +1160,7 @@ def _parse_float_list(s: Optional[str]) -> Optional[list]:
 
 def filter_func(sample: Dict[str, Any], sp: Ssentencepiece, sample_rate: int) -> bool:
     T = sample["audio"].size(1) / sample_rate  # in seconds
-    T = int(T * 100)  # in 10 ms units
+    T = int(T * 100 * 0.9)  # in 10 ms units; 0.9 is for speed perturbation situation.
     T = ((T - 7) // 2 + 1) // 2
     text = sample["text"]
     tokens = sp.encode(text, out_type=str)
@@ -1171,7 +1171,7 @@ def filter_func(sample: Dict[str, Any], sp: Ssentencepiece, sample_rate: int) ->
         return False
     num_repeats = sum( [ a == b for a, b in zip(tokens[1:], tokens[:-1])  ] )
     min_T = len(tokens) + num_repeats
-    if T < min_T:
+    if T < (min_T-1): # -1 for possible higher estimation of T
         # print(f"Filtering out sample with T={T}, S={S}, text={text}, tokens={tokens}, min_T={min_T}")
         return False
     return True
