@@ -1209,7 +1209,8 @@ def save_checkpoint(
       optimizer:
         The optimizer used in the training.
       scaler:
-        The scaler used for mix precision training.
+        The scaler used for mix precision training. Only meaningful for fp16;
+        bf16 does not need loss scaling.
     """
     if rank != 0:
         return
@@ -1463,7 +1464,8 @@ def train_one_epoch(
       valid_dl:
         Dataloader for the validation dataset.
       scaler:
-        The scaler used for mix precision training.
+        The scaler used for mix precision training. Only used for fp16;
+        bf16 does not need loss scaling.
       model_avg:
         The stored model averaged from the start of training.
       tb_writer:
@@ -1483,7 +1485,7 @@ def train_one_epoch(
     param_plotter = ParamPlotter(model, tb_writer, period=50)
 
     def get_scaler_scale():
-        if params.use_autocast and scaler._scale is not None:
+        if params.use_fp16 and scaler._scale is not None:
             return scaler._scale.item()
         else:
             return 1.0
@@ -1524,23 +1526,29 @@ def train_one_epoch(
                     batch=batch,
                     is_training=True,
                     specaug=specaug,
-                    aux_loss_scale=get_scaler_scale() * params.aux_loss_scale * (0.25 if params.batch_idx_train > 2000 else 1.0),
+                    aux_loss_scale=params.aux_loss_scale * (0.25 if params.batch_idx_train > 2000 else 1.0),
                 )
             # summary stats
             tot_loss = (tot_loss * (1 - 1 / params.reset_interval)) + loss_info
 
             # NOTE: We use reduction==sum and loss is computed over utterances
             # in the batch and there is no normalization to it so far.
-            scaler.scale(loss).backward()
+            if params.use_fp16:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
             scheduler.set_batch(batch_idx)
 
             param_plotter.step(params.batch_idx_train)
             if True:
-                scaler.step(optimizer, data=params.max_duration * params.world_size)
-                scaler.update()
+                if params.use_fp16:
+                    scaler.step(optimizer, data=params.max_duration * params.world_size)
+                    scaler.update()
+                else:
+                    optimizer.step(data=params.max_duration * params.world_size)
                 optimizer.zero_grad()
 
-                if params.use_autocast:
+                if params.use_fp16:
                     cur_grad_scale = get_scaler_scale()
 
                     if cur_grad_scale < 0.01:
@@ -1617,7 +1625,7 @@ def train_one_epoch(
                 f"batch {batch_idx}, loss[{loss_info}], "
                 f"tot_loss[{tot_loss}], batch size: {batch_size}, "
                 f"physical_lr: {cur_lr:.3e}, logical_lr: {logical_lr:.3e}, accum_steps: {accum_steps:.3e}, "
-                + (f"grad_scale: {scaler._scale.item()}" if params.use_autocast else "")
+                + (f"grad_scale: {scaler._scale.item()}" if params.use_fp16 else "")
             )
 
 
@@ -1925,11 +1933,12 @@ def run(local_rank, world_size, args):
             num_buckets=params.num_buckets,
         )
 
-    scaler = GradScaler(enabled=params.use_autocast, init_scale=1.0)
-    if checkpoints and "grad_scaler" in checkpoints:
+    # GradScaler is only needed for fp16, whose dynamic range is too narrow.
+    # bf16 has the same exponent range as fp32 and must not be scaled.
+    scaler = GradScaler(enabled=params.use_fp16, init_scale=1.0)
+    if params.use_fp16 and checkpoints and "grad_scaler" in checkpoints:
         logging.info("Loading grad scaler state dict")
         scaler.load_state_dict(checkpoints["grad_scaler"])
-
 
     for epoch in range(params.start_epoch, num_epochs + 1):
         # fix all random seeds before starting the dataloaders, as they require
