@@ -1391,7 +1391,13 @@ def compute_loss(
     if params.use_attention_decoder:
         info["attn_decoder_loss"] = attention_decoder_loss.detach().cpu().item()
     if params.use_lid_head:
-        info["lid_loss"] = lid_loss.detach().cpu().item()
+        # lid_loss is a sum over the samples that contributed. MetricsTracker
+        # divides non-utt_ keys by frames, so multiply by nframes and divide by
+        # the actual number of LID samples to log the per-utterance CE.
+        num_lid = lid_mask.sum().item() if lid_mask is not None else len(texts)
+        info["lid_loss"] = (
+            lid_loss.detach().cpu().item() * nframes / max(num_lid, 1)
+        )
 
     return loss, info
 
