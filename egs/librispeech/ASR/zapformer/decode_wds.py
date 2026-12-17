@@ -149,6 +149,13 @@ def get_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--context-size",
+        type=int,
+        default=2,
+        help="The context size in the decoder. 1 means bigram; 2 means tri-gram",
+    )
+
+    parser.add_argument(
         "--max-sym-per-frame",
         type=int,
         default=1,
@@ -177,7 +184,7 @@ def get_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-samples",
         type=int,
-        default=100,
+        default=1000,
         help="Maximum number of samples in each batch during decoding.",
     )
 
