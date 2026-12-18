@@ -16,7 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 import k2
 import torch
@@ -49,6 +49,8 @@ class AsrModel(nn.Module):
         lid_loss_scale: float = 0.1,
         lid_label_smoothing: float = 0.0,
         lang_emb_zero_init: bool = False,
+        lid_stacks: Tuple[int, ...] = (-1,),
+        intermediate_dims: Tuple[int, ...] = (),
     ):
         """A joint CTC & Transducer ASR model with optional language identification.
 
@@ -161,20 +163,26 @@ class AsrModel(nn.Module):
         self.use_lid_head = use_lid_head
         self.lid_loss_scale = lid_loss_scale
         self.lid_label_smoothing = lid_label_smoothing
+        self.lid_stacks = lid_stacks
         if use_lid_head:
             assert use_lid
             assert num_inject_langs > 0
-            # LID head has one logit per injection id (auto + head langs + other),
-            # so argmax directly gives the injection id used for conditioning.
+            assert len(intermediate_dims) > 0
+            assert all(0 <= i < len(intermediate_dims) for i in lid_stacks)
+            lid_input_dim = sum(intermediate_dims[i] for i in lid_stacks)
             self.lid_head = ScaledLinear(
-                encoder_dim, num_inject_langs, initial_scale=0.1
+                lid_input_dim, num_inject_langs, initial_scale=0.1
             )
 
 
     def forward_encoder(
             self, x: torch.Tensor, x_lens: torch.Tensor, aux_loss_scale: float = 0.0,
             lang_ids: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+            return_intermediate: bool = False,
+    ) -> Union[
+        Tuple[torch.Tensor, torch.Tensor],
+        Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor], List[torch.Tensor]],
+    ]:
         """Compute encoder outputs.
         Args:
           x:
@@ -206,14 +214,32 @@ class AsrModel(nn.Module):
         if self.use_lid and lang_ids is not None:
             lang_emb = self.lang_embedding(lang_ids)  # (N, lang_dim)
 
-        encoder_out, encoder_out_lens = self.encoder(x, x_lens, src_key_padding_mask,
-                                                     aux_loss_scale=aux_loss_scale,
-                                                     lang_emb=lang_emb)
+        if return_intermediate:
+            encoder_result = self.encoder(
+                x,
+                x_lens,
+                src_key_padding_mask,
+                aux_loss_scale=aux_loss_scale,
+                lang_emb=lang_emb,
+                return_intermediate=True,
+            )
+            encoder_out, encoder_out_lens, intermediate, intermediate_lens = encoder_result
+            intermediate = [out.permute(1, 0, 2) for out in intermediate]
+        else:
+            encoder_out, encoder_out_lens = self.encoder(
+                x,
+                x_lens,
+                src_key_padding_mask,
+                aux_loss_scale=aux_loss_scale,
+                lang_emb=lang_emb,
+            )
+            intermediate, intermediate_lens = None, None
 
         encoder_out = encoder_out.permute(1, 0, 2)  # (T, N, C) ->(N, T, C)
         assert torch.all(encoder_out_lens > 0), (x_lens, encoder_out_lens)
 
-
+        if return_intermediate:
+            return encoder_out, encoder_out_lens, intermediate, intermediate_lens
         return encoder_out, encoder_out_lens
 
 
@@ -424,9 +450,17 @@ class AsrModel(nn.Module):
         device = x.device
 
         # Compute encoder outputs
-        encoder_out, encoder_out_lens = self.forward_encoder(x, x_lens,
-                                                             aux_loss_scale=aux_loss_scale,
-                                                             lang_ids=lang_ids)
+        encoder_result = self.forward_encoder(
+            x,
+            x_lens,
+            aux_loss_scale=aux_loss_scale,
+            lang_ids=lang_ids,
+            return_intermediate=self.use_lid_head,
+        )
+        if self.use_lid_head:
+            encoder_out, encoder_out_lens, intermediate, intermediate_lens = encoder_result
+        else:
+            encoder_out, encoder_out_lens = encoder_result
 
         # Prepare lang_emb for joiner injection (reuse embedding from forward_encoder path)
         lang_emb = None
@@ -479,8 +513,8 @@ class AsrModel(nn.Module):
                 "injection ids) to be passed to forward()."
             )
             lid_loss = self._compute_lid_loss(
-                encoder_out=encoder_out,
-                encoder_out_lens=encoder_out_lens,
+                intermediate=intermediate,
+                intermediate_lens=intermediate_lens,
                 lid_targets=real_lang_ids,
                 lid_mask=lid_mask,
             )
@@ -489,40 +523,38 @@ class AsrModel(nn.Module):
 
         return simple_loss, pruned_loss, ctc_loss, attention_decoder_loss, lid_loss
 
+    def lid_logits(
+        self, intermediate: List[torch.Tensor], intermediate_lens: List[torch.Tensor]
+    ) -> torch.Tensor:
+        pooled = []
+        for stack_idx in self.lid_stacks:
+            enc = intermediate[stack_idx]
+            lens = intermediate_lens[stack_idx]
+            mask = make_pad_mask(lens, max_len=enc.size(1))
+            valid = (~mask).unsqueeze(-1).to(enc.dtype)
+            pooled.append(
+                (enc * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+            )
+        return self.lid_head(torch.cat(pooled, dim=-1))
+
     def _compute_lid_loss(
         self,
-        encoder_out: torch.Tensor,
-        encoder_out_lens: torch.Tensor,
+        intermediate: List[torch.Tensor],
+        intermediate_lens: List[torch.Tensor],
         lid_targets: Optional[torch.Tensor],
         lid_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Masked mean-pool encoder output, classify language, return CE loss.
-
-        ``lid_targets`` are the *real* language injection ids (0 = <lang_auto>,
-        1..N = head langs, N+1 = <lang_other>). They are never replaced by
-        ``p_auto``, so the LID head always learns the true language. This is
-        independent of the (possibly auto-replaced) injection ids fed to the
-        encoder/joiner.
-
-        ``lid_mask`` is an optional bool tensor of shape (N,). When given, only
-        those samples contribute to the loss. It is used to restrict LID
-        training to samples whose injection id was replaced by ``<lang_auto>``,
-        where identifying the language is actually non-trivial.
-        """
+        """Masked mean-pool selected intermediate outputs and classify language."""
         assert lid_targets is not None
-        # Detach so LID gradients do not flow back into the encoder.
-        enc = encoder_out.detach()
-        mask = make_pad_mask(encoder_out_lens, max_len=enc.size(1))  # (N, T)
-        valid = (~mask).unsqueeze(-1).to(enc.dtype)  # (N, T, 1)
-        pooled = (enc * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)  # (N, C)
-        lid_logits = self.lid_head(pooled)  # (N, num_inject_langs)
+        lid_logits = self.lid_logits(
+            [out.detach() for out in intermediate], intermediate_lens
+        )
         targets = lid_targets.long()
-        if lid_mask is not None and lid_mask.any():
+        if lid_mask is not None:
             lid_logits = lid_logits[lid_mask]
             targets = targets[lid_mask]
-        elif lid_mask is not None:
-            # No sample was replaced by <lang_auto>: nothing to learn from.
-            return torch.zeros((), device=encoder_out.device)
+            if targets.numel() == 0:
+                return torch.zeros((), device=lid_logits.device)
         return torch.nn.functional.cross_entropy(
             lid_logits,
             targets,

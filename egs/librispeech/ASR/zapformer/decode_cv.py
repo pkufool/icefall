@@ -70,7 +70,6 @@ from decode_wds import (
 from icefall.decode import ctc_greedy_search, ctc_prefix_beam_search
 from icefall.utils import (
     AttributeDict,
-    make_pad_mask,
     setup_logger,
     store_transcripts,
     str2bool,
@@ -357,29 +356,20 @@ def _split_lang_token(params: AttributeDict, hyp_tokens: List[List[int]]):
 
 
 def _lid_head_predict(
-    params: AttributeDict,
     model: nn.Module,
-    encoder_out: torch.Tensor,
-    encoder_out_lens: torch.Tensor,
+    intermediate: List[torch.Tensor],
+    intermediate_lens: List[torch.Tensor],
 ) -> List[int]:
-    """Predict language injection ids with the LID head.
-
-    Masked mean-pooling + linear classifier, matching
-    ``model._compute_lid_loss`` at training time.
-    """
-    enc = encoder_out
-    mask = make_pad_mask(encoder_out_lens, max_len=enc.size(1))  # (N, T)
-    valid = (~mask).unsqueeze(-1).to(enc.dtype)  # (N, T, 1)
-    pooled = (enc * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)  # (N, C)
-    lid_logits = model.lid_head(pooled)  # (N, num_inject_langs)
+    """Predict language injection IDs from configured encoder embeddings."""
+    lid_logits = model.lid_logits(intermediate, intermediate_lens)
     return lid_logits.argmax(dim=-1).tolist()
 
 
 def _collect_lid_preds(
     params: AttributeDict,
     model: nn.Module,
-    encoder_out: torch.Tensor,
-    encoder_out_lens: torch.Tensor,
+    intermediate: List[torch.Tensor],
+    intermediate_lens: List[torch.Tensor],
     hyp_tokens: List[List[int]],
 ) -> Tuple[List[List[int]], Dict[str, List[Optional[int]]]]:
     """Return (text_tokens, {source: pred_inject_id per utt}).
@@ -398,9 +388,7 @@ def _collect_lid_preds(
         text_tokens = [list(t) for t in hyp_tokens]
 
     if params.use_lid and params.use_lid_head:
-        lid_preds["head"] = _lid_head_predict(
-            params, model, encoder_out, encoder_out_lens
-        )
+        lid_preds["head"] = _lid_head_predict(model, intermediate, intermediate_lens)
     else:
         lid_preds["head"] = [None] * n
 
@@ -430,9 +418,17 @@ def decode_batch_rnnt(
         )
 
     lang_ids = _get_decode_lang_ids(params, sp, batch, device) if params.use_lid else None
-    encoder_out, encoder_out_lens = model.forward_encoder(
-        features, feature_lens, lang_ids=lang_ids
-    )[0:2]
+    encoder_result = model.forward_encoder(
+        features,
+        feature_lens,
+        lang_ids=lang_ids,
+        return_intermediate=params.use_lid and params.use_lid_head,
+    )
+    if params.use_lid and params.use_lid_head:
+        encoder_out, encoder_out_lens, intermediate, intermediate_lens = encoder_result
+    else:
+        encoder_out, encoder_out_lens = encoder_result
+        intermediate, intermediate_lens = [], []
 
     if params.decoding_method == "rnnt-greedy-search":
         hyp_tokens = greedy_search_batch(
@@ -448,7 +444,7 @@ def decode_batch_rnnt(
         )
 
     text_tokens, lid_preds = _collect_lid_preds(
-        params, model, encoder_out, encoder_out_lens, hyp_tokens
+        params, model, intermediate, intermediate_lens, hyp_tokens
     )
     hyps = [sp.decode(toks).split() for toks in text_tokens]
     return hyps, lid_preds
@@ -475,9 +471,17 @@ def decode_batch_ctc(
         )
 
     lang_ids = _get_decode_lang_ids(params, sp, batch, device) if params.use_lid else None
-    encoder_out, encoder_out_lens = model.forward_encoder(
-        features, feature_lens, lang_ids=lang_ids
-    )[0:2]
+    encoder_result = model.forward_encoder(
+        features,
+        feature_lens,
+        lang_ids=lang_ids,
+        return_intermediate=params.use_lid and params.use_lid_head,
+    )
+    if params.use_lid and params.use_lid_head:
+        encoder_out, encoder_out_lens, intermediate, intermediate_lens = encoder_result
+    else:
+        encoder_out, encoder_out_lens = encoder_result
+        intermediate, intermediate_lens = [], []
     ctc_output = model.ctc_output(encoder_out)
 
     if params.decoding_method == "ctc-greedy-search":
@@ -496,7 +500,7 @@ def decode_batch_ctc(
         )
 
     text_tokens, lid_preds = _collect_lid_preds(
-        params, model, encoder_out, encoder_out_lens, token_ids
+        params, model, intermediate, intermediate_lens, token_ids
     )
     hyps = [sp.decode(toks).split() for toks in text_tokens]
     return hyps, lid_preds

@@ -391,6 +391,16 @@ def add_model_arguments(parser: argparse.ArgumentParser):
     )
 
     parser.add_argument(
+        "--lid-stacks",
+        type=str,
+        default="last",
+        help="Zero-based encoder stack indices, e.g. '0' or '0,1'. "
+        "'last' uses the final normalized encoder output (the default). "
+        "Multiple selections are mean-pooled separately and concatenated; "
+        "e.g. '0,1,last'.",
+    )
+
+    parser.add_argument(
         "--lid-label-smoothing",
         type=float,
         default=0.0,
@@ -956,6 +966,33 @@ def get_encoder_embed(params: AttributeDict) -> nn.Module:
     return encoder_embed
 
 
+def get_num_encoder_stacks(params: AttributeDict) -> int:
+    downsampling_factor = lookup(params, "downsampling_factor")
+    return len(downsampling_factor) if isinstance(downsampling_factor, tuple) else 1
+
+
+def get_lid_stacks(params: AttributeDict) -> Tuple[int, ...]:
+    if not params.use_lid or not params.use_lid_head:
+        return ()
+    num_stacks = get_num_encoder_stacks(params)
+    stacks = tuple(
+        num_stacks if s.strip().lower() == "last" else int(s.strip())
+        for s in params.lid_stacks.split(",")
+        if s.strip()
+    )
+    if not stacks:
+        raise ValueError("--lid-stacks must select at least one stack")
+    if len(set(stacks)) != len(stacks):
+        raise ValueError(f"--lid-stacks contains duplicates: {stacks}")
+    invalid = [i for i in stacks if not 0 <= i <= num_stacks]
+    if invalid:
+        raise ValueError(
+            f"Invalid --lid-stacks indices {invalid}; expected 0..{num_stacks}, "
+            f"where {num_stacks} is the final encoder output ('last')"
+        )
+    return stacks
+
+
 def get_encoder_model(params: AttributeDict) -> nn.Module:
     encoder = Zapformer(
         input_dim=lookup(params, "embed_dim"),
@@ -1065,6 +1102,13 @@ def get_model(params: AttributeDict) -> nn.Module:
         lid_loss_scale=params.lid_loss_scale,
         lid_label_smoothing=params.lid_label_smoothing if params.use_lid else 0.0,
         lang_emb_zero_init=params.lang_emb_zero_init if params.use_lid else False,
+        lid_stacks=get_lid_stacks(params),
+        intermediate_dims=(
+            (lookup(params, "embed_dim"),) * get_num_encoder_stacks(params)
+            + (output_downsampling_factor * lookup(params, "embed_dim"),)
+            if params.use_lid and params.use_lid_head
+            else ()
+        ),
     )
     return model
 

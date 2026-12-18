@@ -241,7 +241,8 @@ class Zapformer(EncoderInterface):
         src_key_padding_mask: Optional[Tensor] = None,
         aux_loss_scale: float = 0.0,
         lang_emb: Optional[Tensor] = None,
-    ) -> Tuple[Tensor, Tensor]:
+        return_intermediate: bool = False,
+    ) -> Union[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor, List[Tensor], List[Tensor]]]:
         """
         Args:
           x:
@@ -282,7 +283,8 @@ class Zapformer(EncoderInterface):
         src_key_padding_mask = pad_mask(src_key_padding_mask, x.shape[0])
 
         num_stacks = len(self.downsampling_factor)
-
+        intermediate = []
+        intermediate_lens = []
 
         for i, module in enumerate(self.encoders):
             ds = self.downsampling_factor[i]
@@ -306,6 +308,9 @@ class Zapformer(EncoderInterface):
                 aux_loss_scale=aux_loss_scale * ds / (self.output_downsampling_factor * num_stacks)
             )
             x = upsample_by(x, ds)
+            if return_intermediate:
+                intermediate.append(x)
+                intermediate_lens.append(x_lens)
 
         od = self.output_downsampling_factor
         x = downsample_by(x, od)
@@ -315,6 +320,10 @@ class Zapformer(EncoderInterface):
             x_lens = (x_lens + od - 1) // od
 
         x = self.out_norm(x)
+        if return_intermediate:
+            intermediate.append(x)
+            intermediate_lens.append(x_lens)
+            return x, x_lens, intermediate, intermediate_lens
 
         # Disable this as a loss, just keep the code for diagnostics, which are less meaningful
         # now that we do not have the orthogonal constraint.
