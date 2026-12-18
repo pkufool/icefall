@@ -7,7 +7,9 @@
 #   - WER per language (grouped by the raw `lang` field of the manifest)
 #   - overall mixed-unit error rate
 #   - a dedicated summary for every language with a BPE <lang_xx> token
-#   - LID accuracy, per language, plus a confusion matrix over the top-N
+#   - LID accuracy, per language, plus macro / utterance-weighted averages
+#     restricted to the languages with a dedicated <lang_xx> BPE token,
+#     and a confusion matrix over the top-N
 #     languages (both LID sources are recorded when available):
 #       seq  : the lang token emitted in the CTC/RNNT sequence
 #              (requires use_lid=1 and lang_in_sequence=1)
@@ -762,6 +764,10 @@ def save_lid_results(
     """Write per-utterance LID predictions and the LID summary."""
     names = params.inject_id_to_name
     suffix = params.suffix
+    # Languages with a dedicated <lang_xx> BPE token; used for the head-lang
+    # accuracy averages. May be empty for vocabularies without a lang block.
+    head_langs = list(getattr(params, "head_langs", []) or [])
+    head_lang_set = set(head_langs)
 
     available = []
     if any(r[3] is not None for r in lid_records):
@@ -817,6 +823,7 @@ def save_lid_results(
                 per_lang[(gt_raw, gt_id)][0] += 1
                 if pred == gt_id:
                     per_lang[(gt_raw, gt_id)][1] += 1
+            head_stats = []  # (gt_raw, num_utts, num_correct) for <lang_xx> langs
             for (gt_raw, gt_id), (n, c) in sorted(
                 per_lang.items(), key=lambda kv: -kv[1][0]
             ):
@@ -831,6 +838,41 @@ def save_lid_results(
                 logging.info(
                     f"[{test_set_name}] LID-{source} {gt_raw}: "
                     f"{100.0 * c / max(n, 1):.2f} ({c}/{n})"
+                )
+                if gt_raw in head_lang_set:
+                    head_stats.append((gt_raw, n, c))
+
+            # Accuracy averages restricted to the languages that have a
+            # dedicated <lang_xx> token in the BPE vocabulary.
+            print("", file=fd)
+            head_covered = len(head_stats)
+            head_missing = len(head_langs) - head_covered
+            if head_stats:
+                head_rates = [100.0 * c / max(n, 1) for _, n, c in head_stats]
+                head_utt = sum(n for _, n, _ in head_stats)
+                head_correct = sum(c for _, _, c in head_stats)
+                head_macro = sum(head_rates) / len(head_rates)
+                head_utt_weighted = 100.0 * head_correct / max(head_utt, 1)
+            else:
+                head_utt = 0
+                head_macro = float("nan")
+                head_utt_weighted = float("nan")
+            print(f"head_langs_in_vocab\t{len(head_langs)}", file=fd)
+            print(f"head_langs_covered\t{head_covered}", file=fd)
+            print(f"head_langs_missing\t{head_missing}", file=fd)
+            print(
+                f"head_utt_weighted_average\t{head_utt}\t{head_utt_weighted:.2f}",
+                file=fd,
+            )
+            print(
+                f"head_macro_average\t{head_covered}\t{head_macro:.2f}",
+                file=fd,
+            )
+            if head_stats:
+                logging.info(
+                    f"[{test_set_name}] LID-{source} head langs "
+                    f"({head_covered}/{len(head_langs)}): utt-weighted "
+                    f"{head_utt_weighted:.2f}, macro {head_macro:.2f}"
                 )
 
             # Confusion matrix over the top-N languages (rows: gold,
