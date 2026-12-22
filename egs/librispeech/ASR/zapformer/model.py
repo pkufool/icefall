@@ -51,6 +51,8 @@ class AsrModel(nn.Module):
         lang_emb_zero_init: bool = False,
         lid_stacks: Tuple[int, ...] = (-1,),
         intermediate_dims: Tuple[int, ...] = (),
+        lid_head_mlp: bool = False,
+        lid_head_hidden_dim: int = 512,
     ):
         """A joint CTC & Transducer ASR model with optional language identification.
 
@@ -170,9 +172,20 @@ class AsrModel(nn.Module):
             assert len(intermediate_dims) > 0
             assert all(0 <= i < len(intermediate_dims) for i in lid_stacks)
             lid_input_dim = sum(intermediate_dims[i] for i in lid_stacks)
-            self.lid_head = ScaledLinear(
-                lid_input_dim, num_inject_langs, initial_scale=0.1
-            )
+            if lid_head_mlp:
+                self.lid_head = nn.Sequential(
+                    ScaledLinear(
+                        lid_input_dim, lid_head_hidden_dim, initial_scale=0.1
+                    ),
+                    nn.SiLU(),
+                    ScaledLinear(
+                        lid_head_hidden_dim, num_inject_langs, initial_scale=0.1
+                    ),
+                )
+            else:
+                self.lid_head = ScaledLinear(
+                    lid_input_dim, num_inject_langs, initial_scale=0.1
+                )
 
 
     def forward_encoder(

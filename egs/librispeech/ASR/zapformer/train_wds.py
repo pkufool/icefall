@@ -384,6 +384,20 @@ def add_model_arguments(parser: argparse.ArgumentParser):
     )
 
     parser.add_argument(
+        "--lid-head-mlp",
+        type=str2bool,
+        default=False,
+        help="If True, use a two-layer MLP for the LID head instead of one linear layer.",
+    )
+
+    parser.add_argument(
+        "--lid-head-hidden-dim",
+        type=int,
+        default=512,
+        help="Hidden dimension of the MLP LID head.",
+    )
+
+    parser.add_argument(
         "--lid-loss-scale",
         type=float,
         default=0.1,
@@ -1099,6 +1113,8 @@ def get_model(params: AttributeDict) -> nn.Module:
         num_inject_langs=params.num_inject_langs if params.use_lid else 0,
         lang_dim=params.lang_dim,
         use_lid_head=params.use_lid_head if params.use_lid else False,
+        lid_head_mlp=params.lid_head_mlp if params.use_lid else False,
+        lid_head_hidden_dim=params.lid_head_hidden_dim,
         lid_loss_scale=params.lid_loss_scale,
         lid_label_smoothing=params.lid_label_smoothing if params.use_lid else 0.0,
         lang_emb_zero_init=params.lang_emb_zero_init if params.use_lid else False,
