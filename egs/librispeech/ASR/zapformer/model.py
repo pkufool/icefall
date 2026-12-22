@@ -16,7 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 import k2
 import torch
@@ -179,6 +179,8 @@ class AsrModel(nn.Module):
             self, x: torch.Tensor, x_lens: torch.Tensor, aux_loss_scale: float = 0.0,
             lang_ids: Optional[torch.Tensor] = None,
             return_intermediate: bool = False,
+            stack_callback: Optional[Callable] = None,
+            stack_callback_idx: Optional[int] = None,
     ) -> Union[
         Tuple[torch.Tensor, torch.Tensor],
         Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor], List[torch.Tensor]],
@@ -214,7 +216,7 @@ class AsrModel(nn.Module):
         if self.use_lid and lang_ids is not None:
             lang_emb = self.lang_embedding(lang_ids)  # (N, lang_dim)
 
-        if return_intermediate:
+        if return_intermediate or stack_callback is not None:
             encoder_result = self.encoder(
                 x,
                 x_lens,
@@ -222,6 +224,14 @@ class AsrModel(nn.Module):
                 aux_loss_scale=aux_loss_scale,
                 lang_emb=lang_emb,
                 return_intermediate=True,
+                stack_callback=(
+                    None
+                    if stack_callback is None
+                    else lambda i, outs, lens, _: stack_callback(
+                        i, [out.permute(1, 0, 2) for out in outs], lens
+                    )
+                ),
+                stack_callback_idx=stack_callback_idx,
             )
             encoder_out, encoder_out_lens, intermediate, intermediate_lens = encoder_result
             intermediate = [out.permute(1, 0, 2) for out in intermediate]
@@ -404,6 +414,7 @@ class AsrModel(nn.Module):
         lang_ids: Optional[torch.Tensor] = None,
         real_lang_ids: Optional[torch.Tensor] = None,
         lid_mask: Optional[torch.Tensor] = None,
+        stack_callback: Optional[Callable] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -456,6 +467,7 @@ class AsrModel(nn.Module):
             aux_loss_scale=aux_loss_scale,
             lang_ids=lang_ids,
             return_intermediate=self.use_lid_head,
+            stack_callback=stack_callback,
         )
         if self.use_lid_head:
             encoder_out, encoder_out_lens, intermediate, intermediate_lens = encoder_result
@@ -524,10 +536,14 @@ class AsrModel(nn.Module):
         return simple_loss, pruned_loss, ctc_loss, attention_decoder_loss, lid_loss
 
     def lid_logits(
-        self, intermediate: List[torch.Tensor], intermediate_lens: List[torch.Tensor]
+        self,
+        intermediate: List[torch.Tensor],
+        intermediate_lens: List[torch.Tensor],
+        stack_indices: Optional[Tuple[int, ...]] = None,
     ) -> torch.Tensor:
         pooled = []
-        for stack_idx in self.lid_stacks:
+        stack_indices = self.lid_stacks if stack_indices is None else stack_indices
+        for stack_idx in stack_indices:
             enc = intermediate[stack_idx]
             lens = intermediate_lens[stack_idx]
             mask = make_pad_mask(lens, max_len=enc.size(1))

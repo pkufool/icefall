@@ -173,6 +173,15 @@ def get_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--lid-auto-inject",
+        type=str2bool,
+        default=False,
+        help="Predict language from the configured shallow LID stacks. In auto "
+        "mode, use that prediction for later language-injection stacks; in "
+        "oracle mode, keep the annotated language and warn on mismatches.",
+    )
+
+    parser.add_argument(
         "--cer-langs",
         type=str,
         default="th,lo",
@@ -359,10 +368,62 @@ def _lid_head_predict(
     model: nn.Module,
     intermediate: List[torch.Tensor],
     intermediate_lens: List[torch.Tensor],
-) -> List[int]:
+    stack_indices: Optional[Tuple[int, ...]] = None,
+) -> torch.Tensor:
     """Predict language injection IDs from configured encoder embeddings."""
-    lid_logits = model.lid_logits(intermediate, intermediate_lens)
-    return lid_logits.argmax(dim=-1).tolist()
+    return model.lid_logits(intermediate, intermediate_lens, stack_indices)
+
+
+def _make_stack_callback(params: AttributeDict, model: nn.Module, lang_ids):
+    if not params.lid_auto_inject or not params.use_lid or not params.use_lid_head:
+        return None
+
+    lid_stacks = tuple(model.lid_stacks)
+    num_stacks = len(model.encoder.downsampling_factor)
+    inject_stacks = tuple(
+        int(s.strip()) for s in params.lang_inject_stacks.split(",") if s.strip()
+    )
+    if any(stack < 0 or stack >= num_stacks for stack in inject_stacks):
+        raise ValueError(f"Invalid --lang-inject-stacks: {inject_stacks}")
+    predict_after = max(lid_stacks)
+    if (
+        params.lang_mode == "auto"
+        and not params.lang
+        and inject_stacks
+        and min(inject_stacks) <= predict_after
+    ):
+        raise ValueError(
+            "Auto LID injection requires the first lang-inject-stack to be "
+            f"deeper than the last LID stack (LID={lid_stacks}, "
+            f"injection={inject_stacks})"
+        )
+
+    requested_ids = lang_ids.clone()
+
+    def callback(stack_idx, intermediate, intermediate_lens):
+        if stack_idx != predict_after:
+            return None
+
+        logits = _lid_head_predict(model, intermediate, intermediate_lens, lid_stacks)
+        logits[:, 0] = -torch.inf
+        pred_ids = logits.argmax(dim=-1)
+        if params.lang_mode == "auto" and not params.lang:
+            lang_ids.copy_(pred_ids)
+            return model.lang_embedding(lang_ids)
+
+        mismatch = pred_ids != requested_ids
+        if mismatch.any():
+            logging.warning(
+                "LID prediction disagrees with requested language for %d/%d "
+                "utterances (predicted IDs=%s, requested IDs=%s)",
+                int(mismatch.sum().item()),
+                int(mismatch.numel()),
+                pred_ids[mismatch].tolist(),
+                requested_ids[mismatch].tolist(),
+            )
+        return None
+
+    return callback
 
 
 def _collect_lid_preds(
@@ -388,7 +449,11 @@ def _collect_lid_preds(
         text_tokens = [list(t) for t in hyp_tokens]
 
     if params.use_lid and params.use_lid_head:
-        lid_preds["head"] = _lid_head_predict(model, intermediate, intermediate_lens)
+        # _lid_head_predict returns one logit vector per utterance. Convert the
+        # argmax IDs to Python ints before storing them; downstream code uses
+        # these IDs to index the BPE language-name list and compare with gold.
+        head_logits = _lid_head_predict(model, intermediate, intermediate_lens)
+        lid_preds["head"] = head_logits.argmax(dim=-1).tolist()
     else:
         lid_preds["head"] = [None] * n
 
@@ -418,11 +483,14 @@ def decode_batch_rnnt(
         )
 
     lang_ids = _get_decode_lang_ids(params, sp, batch, device) if params.use_lid else None
+    stack_callback = _make_stack_callback(params, model, lang_ids)
     encoder_result = model.forward_encoder(
         features,
         feature_lens,
         lang_ids=lang_ids,
         return_intermediate=params.use_lid and params.use_lid_head,
+        stack_callback=stack_callback,
+        stack_callback_idx=max(model.lid_stacks) if stack_callback is not None else None,
     )
     if params.use_lid and params.use_lid_head:
         encoder_out, encoder_out_lens, intermediate, intermediate_lens = encoder_result
@@ -471,11 +539,14 @@ def decode_batch_ctc(
         )
 
     lang_ids = _get_decode_lang_ids(params, sp, batch, device) if params.use_lid else None
+    stack_callback = _make_stack_callback(params, model, lang_ids)
     encoder_result = model.forward_encoder(
         features,
         feature_lens,
         lang_ids=lang_ids,
         return_intermediate=params.use_lid and params.use_lid_head,
+        stack_callback=stack_callback,
+        stack_callback_idx=max(model.lid_stacks) if stack_callback is not None else None,
     )
     if params.use_lid and params.use_lid_head:
         encoder_out, encoder_out_lens, intermediate, intermediate_lens = encoder_result
@@ -1023,8 +1094,16 @@ def main():
             )
         elif params.use_lid_head:
             logging.info(
-                "LID-head decoding enabled: masked-mean pool encoder outputs, "
-                "apply model.lid_head, and take argmax."
+                "LID-head decoding enabled: masked-mean pool selected "
+                "intermediate embeddings and apply model.lid_head."
+            )
+        if params.lid_auto_inject and not params.use_lid_head:
+            raise ValueError("--lid-auto-inject requires --use-lid-head true")
+        if params.lid_auto_inject:
+            logging.info(
+                "Shallow LID injection enabled: auto mode uses the shallow "
+                "prediction for later injection stacks; oracle mode only logs "
+                "prediction mismatches."
             )
     else:
         if params.lang or params.lang_mode != "auto":

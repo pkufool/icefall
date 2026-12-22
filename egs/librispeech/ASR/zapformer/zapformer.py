@@ -242,7 +242,10 @@ class Zapformer(EncoderInterface):
         aux_loss_scale: float = 0.0,
         lang_emb: Optional[Tensor] = None,
         return_intermediate: bool = False,
+        stack_callback=None,
+        stack_callback_idx: Optional[int] = None,
     ) -> Union[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor, List[Tensor], List[Tensor]]]:
+
         """
         Args:
           x:
@@ -283,6 +286,7 @@ class Zapformer(EncoderInterface):
         src_key_padding_mask = pad_mask(src_key_padding_mask, x.shape[0])
 
         num_stacks = len(self.downsampling_factor)
+        collect_intermediate = return_intermediate or stack_callback is not None
         intermediate = []
         intermediate_lens = []
 
@@ -308,9 +312,15 @@ class Zapformer(EncoderInterface):
                 aux_loss_scale=aux_loss_scale * ds / (self.output_downsampling_factor * num_stacks)
             )
             x = upsample_by(x, ds)
-            if return_intermediate:
+            if collect_intermediate:
                 intermediate.append(x)
                 intermediate_lens.append(x_lens)
+            if stack_callback is not None and i == stack_callback_idx:
+                updated_lang_emb = stack_callback(
+                    i, intermediate, intermediate_lens, lang_emb
+                )
+                if updated_lang_emb is not None:
+                    lang_emb = updated_lang_emb
 
         od = self.output_downsampling_factor
         x = downsample_by(x, od)
@@ -320,9 +330,14 @@ class Zapformer(EncoderInterface):
             x_lens = (x_lens + od - 1) // od
 
         x = self.out_norm(x)
-        if return_intermediate:
+        if collect_intermediate:
             intermediate.append(x)
             intermediate_lens.append(x_lens)
+        if stack_callback is not None and stack_callback_idx == num_stacks:
+            lang_emb = stack_callback(
+                num_stacks, intermediate, intermediate_lens, lang_emb
+            )
+        if return_intermediate:
             return x, x_lens, intermediate, intermediate_lens
 
         # Disable this as a loss, just keep the code for diagnostics, which are less meaningful
